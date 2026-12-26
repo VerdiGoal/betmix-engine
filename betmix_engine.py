@@ -22,7 +22,7 @@ RUN_BUDGET = 30            # per sport per run (spread over the day's runs)
 LIST_EVERY_H = 2.5
 PAUSE = 6.2                # per-minute limit on the free plan
 KEEP_DAYS = 3
-MODEL = "betmix-1.0"
+MODEL = "betmix-1.1"
 
 SPORTS = {
     "football":   {"name": "Football",   "icon": "⚽", "base": "https://v3.football.api-sports.io",
@@ -224,7 +224,7 @@ def h2h_probs(sport, g, games):
     if not tot:
         return None, (0, 0, 0)
     ph, pd, pa = cfg["prior"]
-    k = 3.0                                    # shrink small samples toward the sport's normal result split
+    k = 6.0                                    # shrink small samples toward the sport's normal result split
     p = {"home": (hw + k * ph) / (tot + k), "draw": (dw + k * pd) / (tot + k) if cfg["draws"] else 0.0,
          "away": (aw + k * pa) / (tot + k)}
     s = sum(p.values())
@@ -301,6 +301,14 @@ def predict(sport, g, elo, h2h_resp, odds_resp):
     p = {k: sum(comps[c][k] * weights[c] for c in comps) / tw for k in ("home", "draw", "away")}
     if not cfg["draws"]:
         p["draw"] = 0.0
+    if "market" not in comps:                          # without bookmakers, never claim more than 75%
+        top_k = max(p, key=p.get)
+        if p[top_k] > 0.75:
+            extra = p[top_k] - 0.75
+            p[top_k] = 0.75
+            others = [k for k in p if k != top_k and (cfg["draws"] or k != "draw")]
+            for k in others:
+                p[k] += extra / len(others)
     s = sum(p.values()); p = {k: round(v / s, 4) for k, v in p.items()}
     pick = max(("home", "draw", "away"), key=lambda k: p[k])
     top = p[pick]
@@ -310,8 +318,10 @@ def predict(sport, g, elo, h2h_resp, odds_resp):
         tip = max(options, key=options.get)
         tip_p = options[tip]
     confidence = "high" if tip_p >= 0.72 or top >= 0.62 else "medium" if tip_p >= 0.58 else "low"
-    if len(comps) == 1 and "market" not in comps and confidence == "high":
-        confidence = "medium"                          # one weak signal only: never 'high'
+    if "market" not in comps:                          # no bookmaker check: at most 'medium'
+        confidence = "medium" if confidence == "high" else confidence
+    if len(comps) == 1 and "market" not in comps:
+        confidence = "low"                             # one weak signal only
     label = {"1": f"{g['home']} to win", "2": f"{g['away']} to win", "X": "Draw", "1X": f"{g['home']} or draw",
              "X2": f"{g['away']} or draw", "12": "No draw"}[tip]
     why.append(f"BetMix mix ({' + '.join(sorted(comps))}): {label} at {round(tip_p * 100)}%.")
@@ -323,7 +333,38 @@ def predict(sport, g, elo, h2h_resp, odds_resp):
                      "score": f"{norm(sport, x)['hs']}-{norm(sport, x)['as']}"}
                     for x in sorted(h2h_resp or [], key=lambda x: str((x.get('fixture') or {}).get('date') or x.get('date') or ''), reverse=True)[:6]
                     if norm(sport, x)["status"] == "finished"],
+            "signalsUsed": len(comps), "hasMarket": "market" in comps,
             "model": MODEL, "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def upgrade_old(sport, g):
+    """Apply the newer, more careful rules to predictions made by an older engine version."""
+    pr = g.get("prediction")
+    if not pr or pr.get("model") == MODEL:
+        return
+    cfg = SPORTS[sport]
+    has_m = "market" in pr.get("signals", {})
+    pr["hasMarket"], pr["signalsUsed"] = has_m, len(pr.get("signals", {}))
+    p = pr["prob"]
+    if not has_m:
+        top_k = max(p, key=p.get)
+        if p[top_k] > 0.75:
+            extra = p[top_k] - 0.75
+            p[top_k] = 0.75
+            others = [k for k in p if k != top_k and (cfg["draws"] or k != "draw")]
+            for k in others:
+                p[k] = round(p[k] + extra / len(others), 4)
+        t = pr["tip"]
+        tp = sum(p[{"1": "home", "X": "draw", "2": "away"}[c]] for c in t)
+        pr["tipProb"] = round(tp, 4)
+        conf = "high" if tp >= 0.72 else "medium" if tp >= 0.58 else "low"
+        if conf == "high": conf = "medium"
+        if pr["signalsUsed"] <= 1: conf = "low"
+        pr["confidence"] = conf
+        pr["why"] = [w if not w.startswith("BetMix mix") else
+                     f"BetMix mix ({' + '.join(sorted(pr.get('signals', {})))}): {pr['tipLabel']} at {round(tp * 100)}%."
+                     for w in pr.get("why", [])]
+    pr["model"] = MODEL
 
 
 def tip_correct(pred, hs, as_):
@@ -375,6 +416,8 @@ def run_sport(sport, now_dt):
             raw_list = load(f"{OUT}/{sport}/raw-{today}.json", [])
         games = [norm(sport, x) for x in raw_list]
         byid = {x["id"]: x for x in tfile["games"]}
+        for x in tfile["games"]:
+            upgrade_old(sport, x)
         for n in games:
             elo_update(sport, elo, n)
             old = byid.get(n["id"])
@@ -422,25 +465,49 @@ def summaries(now_dt):
     today = now_dt.strftime("%Y-%m-%d")
     days = sorted({(now_dt - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(KEEP_DAYS)})
     all_today, record = [], {}
+    ledger = load(f"{OUT}/ledger.json", {})
     meta = {"updatedAt": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), "model": MODEL, "today": today, "sports": {}}
     for sport, cfg in SPORTS.items():
         have = [d for d in days if os.path.exists(f"{OUT}/{sport}/{d}.json")]
         meta["sports"][sport] = {"name": cfg["name"], "icon": cfg["icon"], "draws": cfg["draws"], "days": have}
         for d in have:
             for g in load(f"{OUT}/{sport}/{d}.json", {}).get("games", []):
-                if g.get("result"):
-                    r = record.setdefault(sport, {"games": 0, "correct": 0})
-                    r["games"] += 1
-                    r["correct"] += 1 if g["result"]["correct"] else 0
+                if g.get("result") and g.get("prediction"):
+                    pr = g["prediction"]
+                    ledger[g["id"]] = {"s": sport, "l": f"{g['country']} - {g['league']}", "d": d,
+                                       "t": pr["tip"], "p": pr["tipProb"], "c": pr["confidence"],
+                                       "ok": bool(g["result"]["correct"]), "m": bool(pr.get("hasMarket"))}
                 if d == today and g.get("prediction"):
                     all_today.append(g)
+    cut60 = (now_dt - timedelta(days=60)).strftime("%Y-%m-%d")
+    ledger = {k: v for k, v in ledger.items() if v["d"] >= cut60}
+    save(f"{OUT}/ledger.json", ledger)
+    def rate(items):
+        n = len(items)
+        return {"games": n, "correct": sum(1 for x in items if x["ok"]),
+                "rate": round(sum(1 for x in items if x["ok"]) / n, 3) if n else None}
+    for window in (7, 30):
+        cut = (now_dt - timedelta(days=window)).strftime("%Y-%m-%d")
+        items = [v for v in ledger.values() if v["d"] >= cut]
+        record[f"last{window}"] = {"all": rate(items), **{sp: rate([x for x in items if x["s"] == sp]) for sp in SPORTS}}
+    bands = {}
+    for name, lo, hi in (("Competitive", 0, .60), ("Moderate", .60, .70), ("Strong", .70, .80), ("Very strong", .80, 1.01)):
+        bands[name] = rate([v for v in ledger.values() if lo <= v["p"] < hi])
+    record["bands"] = bands
+    leagues = {}
+    for v in ledger.values():
+        leagues.setdefault(v["l"], []).append(v)
+    record["leagues"] = sorted([{"league": k, **rate(v)} for k, v in leagues.items() if len(v) >= 5],
+                               key=lambda x: -x["games"])[:30]
     upcoming = [g for g in all_today if g["status"] == "scheduled"]
-    top10 = sorted(upcoming, key=lambda g: -g["prediction"]["tipProb"])[:10]
-    singles = [g for g in upcoming if len(g["prediction"]["tip"]) == 1 and g["prediction"]["confidence"] != "low"]
-    tips = sorted(singles, key=lambda g: -g["prediction"]["tipProb"])[:8]
+    def strength(g):                                   # bookmaker-checked picks first, then more signals
+        pr = g["prediction"]
+        return (1 if pr.get("hasMarket") else 0, pr.get("signalsUsed", 1), pr["tipProb"])
+    top10 = sorted(upcoming, key=lambda g: (strength(g)[0], g["prediction"]["tipProb"]), reverse=True)[:10]
+    safe = [g for g in upcoming if g["prediction"]["confidence"] != "low"
+            and (g["prediction"].get("hasMarket") or g["prediction"].get("signalsUsed", 1) >= 2)]
+    tips = sorted(safe, key=lambda g: g["prediction"]["tipProb"], reverse=True)[:8]
     save(f"{OUT}/top.json", {"date": today, "updatedAt": meta["updatedAt"], "top10": top10, "tips": tips})
-    for r in record.values():
-        r["rate"] = round(r["correct"] / r["games"], 3) if r["games"] else None
     meta["record"] = record
     save(f"{OUT}/meta.json", meta)
     log("top10:", len(top10), "tips:", len(tips), "record:", record)
