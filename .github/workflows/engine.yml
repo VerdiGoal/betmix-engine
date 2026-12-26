@@ -1,0 +1,37 @@
+name: BetMix predictions
+
+on:
+  schedule:
+    - cron: "41 */3 * * *"   # every 3 hours (UTC)
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["betmix_engine.py", ".github/workflows/engine.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: betmix-engine
+  cancel-in-progress: false
+
+jobs:
+  predict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run BetMix engine
+        env:
+          BETMIX_API_KEY: ${{ secrets.BETMIX_API_KEY }}
+        run: python betmix_engine.py
+      - name: Save predictions
+        run: |
+          git config user.name "betmix-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add docs
+          git commit -m "Predictions $(date -u +%Y-%m-%dT%H:%MZ)" || echo "No changes"
+          for i in 1 2 3; do git pull --rebase --no-edit && git push && break; sleep 10; done
