@@ -21,7 +21,7 @@ DAILY_BUDGET = 92          # of 100 free requests per sport
 RUN_BUDGET = 30            # per sport per run (spread over the day's runs)
 LIST_EVERY_H = 2.5
 PAUSE = 6.2                # per-minute limit on the free plan
-KEEP_DAYS = 3
+KEEP_DAYS = 6
 MODEL = "betmix-1.1"
 
 SPORTS = {
